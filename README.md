@@ -1,5 +1,9 @@
 # NVK Wine bridge — window patch (DXVK 32-bit)
 
+<p align="center">
+  <img src="assets/icons/nvk-wine-bridge-icon-256.png" width="128" alt="NVK Wine bridge logo">
+</p>
+
 Patch for `libnvk_wine.dylib` (winebridge) so 32-bit D3D9 games rendered through
 DXVK/NVK actually appear on screen.
 
