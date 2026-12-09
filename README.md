@@ -1,113 +1,117 @@
-# NVK Wine bridge — patch jendela (DXVK 32-bit)
+# NVK Wine bridge — window patch (DXVK 32-bit)
 
-Patch untuk `libnvk_wine.dylib` (winebridge) supaya game D3D9 32-bit yang
-dirender lewat DXVK/NVK benar-benar muncul di layar.
+Patch for `libnvk_wine.dylib` (winebridge) so 32-bit D3D9 games rendered through
+DXVK/NVK actually appear on screen.
 
-## Masalah
-Wine membuat HWND 1920×1080, DXVK membuat swapchain 1920×1080 di CAMetalLayer
-milik jendela itu, tetapi jendela tetap `SW_HIDE`: pada jalur DXVK tidak ada
-yang memanggil `ShowWindow`, sedangkan wined3d melakukannya sendiri (itu sebabnya
-`renderer=wined3d` selalu tampil).
+## Problem
 
-## Isi patch (`bridge-window.patch`)
-- `bridge.mm` (`NVKBRIDGE_WINE`): setelah `vkCreateSwapchainKHR` berhasil,
-  jadwalkan timer 500 ms (maks 30 dtk) di main queue yang memanggil
-  `orderFrontRegardless` + `setLevel:` + `setCollectionBehavior:` pada NSWindow
-  pemilik layer, dan log geometri layer/view/window ke stderr.
-- Order-front **tidak boleh** dilakukan di dalam `vkCreateSwapchainKHR`
-  (Wine langsung gagal: `Assertion failed: vkCreateSwapchainKHR`).
+Wine creates a 1920x1080 HWND, DXVK creates a 1920x1080 swapchain on that window's
+CAMetalLayer, but the window stays `SW_HIDE`: on the DXVK path nothing calls
+`ShowWindow`, while wined3d does it itself (that is why `renderer=wined3d` always shows).
 
-## Diagnostik di log (`~/Library/Logs/NVK-Wine/*.log`)
-- `NVK Layer: … view_layer_is_ours=1 …` — layer milik view, 1920×1080, opacity 1.
-- `NVK Frame: … presented=<n> fps=<n>` — frame yang benar-benar dikirim ke drawable Metal.
-- `NVK Luma: mean=… of 255` — sampel isi IOSurface (0 = hitam). Lock memakai
-  `kIOSurfaceLockAvoidSync`, jadi bisa gagal saat fps tinggi (tidak memblok presentasi).
+## Patch contents (`bridge-window.patch`)
 
-## Hasil penyelidikan layar hitam (3 Des 2026)
-- Jendela sudah tampil: `CGWindowList` = `wine | 1920x1080 onscreen=true`.
-- Frame benar-benar dipresentasikan: `NVK Frame: presented=<n> fps=135..150`.
-- **Namun isi frame hitam total**: dump IOSurface (`NVK FrameDump … mean=0.0 max=0`)
-  juga 0 untuk probe D3D11 resmi, bukan hanya NFSMW.
-- Buffer readback diisi 0x40 sebelum copy, hasilnya tetap 0 → perintah copy GPU
-  benar-benar menulis nol, jadi citra swapchain-nya sendiri kosong.
-- Semua komponen driver terpasang **identik dengan paket nvk-3.0.5**
-  (`libvulkan_nouveau.dylib` 3e9b18a0…, `NVMTLDriver` b146359b…, kext, provider).
-  Jadi patch driver yang dulu membuat jalur ini hidup tidak ada salinannya.
+- `bridge.mm` (`NVKBRIDGE_WINE`): after `vkCreateSwapchainKHR` succeeds, schedule a
+  500 ms timer (max 30 s) on the main queue that calls `orderFrontRegardless` +
+  `setLevel:` + `setCollectionBehavior:` on the NSWindow owning the layer, and logs
+  layer/view/window geometry to stderr.
+- Order-front **must not** happen inside `vkCreateSwapchainKHR` (Wine fails immediately:
+  `Assertion failed: vkCreateSwapchainKHR`).
 
-### Saklar
-- `NVK_WINE_CPU_PRESENT=1` — paksa present lewat readback CPU (default mati: jalur ini membuat `vkQueuePresentKHR` gagal).
-- `NVK_WINE_HOST_PRESENT=1` — paksa impor host-pointer (default mati: drawable tetap hitam).
-- `WINE_NVK_MAP_PLACED=1` — kembalikan `VK_EXT_map_memory_placed` (lihat bagian perbaikan di bawah).
+## Diagnostics in the log (`~/Library/Logs/NVK-Wine/*.log`)
 
-## Perbaikan 4 Des 2026 — layar hitam teratasi
+- `NVK Layer: ... view_layer_is_ours=1 ...` — layer belongs to the view, 1920x1080, opacity 1.
+- `NVK Frame: ... presented=<n> fps=<n>` — frames actually sent to the Metal drawable.
+- `NVK Luma: mean=... of 255` — sample of the IOSurface contents (0 = black). Lock uses
+  `kIOSurfaceLockAvoidSync`, so it can fail at high fps (it does not block presentation).
 
-Dua sebab, keduanya sudah diperbaiki di `bridge-present-fix.patch` (diterapkan
-setelah `bridge-window.patch` oleh `build.sh`):
+## Black screen investigation (3 Dec 2026)
 
-1. **`VK_EXT_map_memory_placed` bocor ke DXVK 32-bit.** `win32u` Wine 11 32-bit
-   memetakan memori placed sendiri dan mengabaikan pointer ICD, sedangkan NVK
-   mengiklankan ekstensi itu tanpa menghormati `pPlacedAddress`. DXVK menulis ke
-   mapping yang tidak pernah sampai ke alokasi swapchain → IOSurface nol.
-   `device_extensions()` sekarang membuang ekstensi itu untuk Wine.
-2. **Jalur present percobaan aktif secara default.** Patch jendela lama membuat
-   readback CPU dan host-pointer jadi default; jalur CPU menggagalkan
-   `vkQueuePresentKHR` (`Assertion failed: !status && "vkQueuePresentKHR"`,
-   `loader_thunks.c:6611`) dan host-pointer tetap hitam. Keduanya kini opt-in.
+- Window is visible: `CGWindowList` = `wine | 1920x1080 onscreen=true`.
+- Frames are really presented: `NVK Frame: presented=<n> fps=135..150`.
+- **But frame contents are fully black**: IOSurface dump (`NVK FrameDump ... mean=0.0 max=0`)
+  is also 0 for the official D3D11 probe, not only NFSMW.
+- The readback buffer is filled with 0x40 before copy, result still 0 → the GPU copy
+  command really writes zeros, so the swapchain image itself is empty.
+- All driver components are installed **identically to the nvk-3.0.5 package**
+  (`libvulkan_nouveau.dylib` 3e9b18a0..., `NVMTLDriver` b146359b..., kext, provider).
+  So the driver patch that once made this path work has no surviving copy.
 
-3. **Timer visibilitas berhenti di 30 detik.** Timer itu membatalkan dirinya setelah
-   60 tick, sehingga log present berhenti dan tampak seperti game membeku. Sekarang
-   timer hidup selama jendela ada (target dipegang secara *weak* supaya aman saat
-   keluar) dan tetap `orderFrontRegardless` setelah alt-tab/mode change. Counter
-   frame dicatat tiap 4 detik, plus satu dump IOSurface di frame 1200.
+### Switches
 
-## Optimasi (4 Des 2026, terukur)
+- `NVK_WINE_CPU_PRESENT=1` — force present via CPU readback (default off: this path makes
+  `vkQueuePresentKHR` fail).
+- `NVK_WINE_HOST_PRESENT=1` — force host-pointer import (default off: drawable stays black).
+- `WINE_NVK_MAP_PLACED=1` — restore `VK_EXT_map_memory_placed` (see the fix below).
 
-- **Present tidak bisa lebih “zero-copy” lagi.** Probe di bridge menunjukkan impor
-  fd-token IOSurface berhasil (`r=0`, `align=0`, memory type device-local), jadi
-  frame ditulis GPU langsung ke memori IOSurface dan `presentation=gpu-copy`
-  dengan `game-frame CPU pixel traffic=0`. Sisa satu blit 8,3 MB/frame tidak
-  bisa dihapus: target render NVK adalah image tiled, sedangkan IOSurface linear
-  per baris. Jalur readback CPU/host-pointer tetap dimatikan.
-- **Compiler thread 12 → 8** (`dxvk.numCompilerThreads = 8`). CPU-nya i7-13620H
-  (6P+4E); DXVK mengonfirmasi “Using 8 compiler threads”. Fps menu per run:
-  12 thread = 119/95/127, 8 thread = 139/110/118 (n=3, variasi besar).
-- **`dxvk.maxFrameLatency = 1`** — efek paling konsisten: frame terkirim sampai
-  detik ~32–36 naik dari ±2.100–2.200 menjadi 2.529–2.755 (+±20%, 3 run).
-- **Descriptor buffer sengaja tetap mati.** NVK mengekspos
-  `VK_EXT_descriptor_buffer`, tetapi launcher mencatat regresi teks karakter/HUD
-  di NVK; permintaan `True` lewat `dxvk_config` juga kalah oleh base `False`.
-- **Shader cache sudah bekerja**: DXVK memuat 96 shader (674 kB) dari prefix
-  (`AppData\Local\dxvk`); berkas lama `dxvk-state/speed.dxvk-cache` (5,8 kB)
-  tidak dipakai.
+## Fix of 4 Dec 2026 — black screen resolved
 
-Konfigurasi akhir di `settings.conf`: `dxvk_config=dxvk.numCompilerThreads = 8;
- dxvk.enableGraphicsPipelineLibrary = True; dxvk.maxFrameLatency = 1`, dengan
+Two causes, both fixed in `bridge-present-fix.patch` (applied after `bridge-window.patch`
+by `build.sh`):
+
+1. **`VK_EXT_map_memory_placed` leaks into 32-bit DXVK.** Wine 11 32-bit `win32u` maps
+   placed memory itself and ignores the ICD pointer, while NVK advertises the extension
+   without honoring `pPlacedAddress`. DXVK writes into a mapping that never reaches the
+   swapchain allocation → zero IOSurface. `device_extensions()` now drops that extension for Wine.
+2. **Trial present paths on by default.** The old window patch made CPU readback and
+   host-pointer the default; the CPU path breaks `vkQueuePresentKHR`
+   (`Assertion failed: !status && "vkQueuePresentKHR"`, `loader_thunks.c:6611`) and host-pointer
+   stays black. Both are now opt-in.
+
+3. **Visibility timer stopped at 30 seconds.** The timer cancelled itself after 60 ticks, so
+   present logging stopped and looked like the game froze. The timer now lives as long as the
+   window (target held *weak* for safe exit) and keeps `orderFrontRegardless` after alt-tab/mode
+   change. Frame counter is logged every 4 seconds, plus one IOSurface dump at frame 1200.
+
+## Optimizations (4 Dec 2026, measured)
+
+- **Present cannot be more "zero-copy".** The bridge probe shows IOSurface fd-token import
+  succeeds (`r=0`, `align=0`, memory type device-local), so frames are written by the GPU
+  directly into IOSurface memory and `presentation=gpu-copy` with `game-frame CPU pixel traffic=0`.
+  The remaining single 8.3 MB/frame blit cannot be removed: the NVK render target is a tiled
+  image, while IOSurface is linear per row. CPU readback/host-pointer paths stay disabled.
+- **Compiler threads 12 → 8** (`dxvk.numCompilerThreads = 8`). CPU is i7-13620H (6P+4E);
+  DXVK confirms "Using 8 compiler threads". Menu fps per run: 12 threads = 119/95/127,
+  8 threads = 139/110/118 (n=3, high variance).
+- **`dxvk.maxFrameLatency = 1`** — most consistent effect: frames delivered up to ~32–36 s rose
+  from ~2.100–2.200 to 2.529–2.755 (+~20%, 3 runs).
+- **Descriptor buffer deliberately left off.** NVK exposes `VK_EXT_descriptor_buffer`, but the
+  launcher records a character/HUD text regression on NVK; a `True` request through `dxvk_config`
+  is also overridden by the base `False`.
+- **Shader cache works**: DXVK loads 96 shaders (674 kB) from the prefix
+  (`AppData\Local\dxvk`); the old `dxvk-state/speed.dxvk-cache` (5.8 kB) is not used.
+
+Final config in `settings.conf`: `dxvk_config=dxvk.numCompilerThreads = 8;
+ dxvk.enableGraphicsPipelineLibrary = True; dxvk.maxFrameLatency = 1`, with
 `mailbox/reuse/async = 0`.
 
-Bukti (RTX 4060 Laptop, macOS 26.7.3, driver `v3.0.5-nvk`, DXVK 3.2 x86):
-jendela `1920x1080 onscreen=1`, present kontinu ±50–145 fps tanpa assertion, dan
-dump IOSurface frame 1200/2000/2400 berisi gambar nyata (mean 66–91, max 255,
-±70–79% piksel tidak hitam). Syarat lain tetap: `prefix=/Users/adjira/wine-test-nfs`,
-`mailbox/reuse/async=0`, `WindowedMode = 4`, dan server Plak hidup
-(`service_cmd` di `settings.conf`).
+Evidence (RTX 4060 Laptop, macOS 26.7.3, driver `v3.0.5-nvk`, DXVK 3.2 x86):
+window `1920x1080 onscreen=1`, continuous present at ~50–145 fps without assertion, and IOSurface
+dumps at frames 1200/2000/2400 contain real images (mean 66–91, max 255, ~70–79% non-black pixels).
+Other requirements remain: `prefix=/Users/adjira/wine-test-nfs`, `mailbox/reuse/async=0`,
+`WindowedMode = 4`, and the Plak server running (`service_cmd` in `settings.conf`).
 
-## Build & pasang
+## Build & install
+
 ```bash
-bash build.sh             # build ke ./build/lib
-bash build.sh --install   # (root) salin ke provider + perbarui hash manifest
+bash build.sh             # build to ./build/lib
+bash build.sh --install   # (root) copy to provider + update hash manifest
 ```
-Sumber provider: `nvk/native-macos/bridge.mm` @ `503cbd2` (lihat
-`/Library/GPUBundles/nvmtl/wine/FRONTEND-BUILD.json`).
-Butuh Vulkan-Headers: `git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers /tmp/vkheaders`.
+
+Provider source: `nvk/native-macos/bridge.mm` @ `503cbd2` (see
+`/Library/GPUBundles/nvmtl/wine/FRONTEND-BUILD.json`). Needs Vulkan-Headers:
+`git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers /tmp/vkheaders`.
 
 ## Hash manifest
-`nvk-runtime check` memverifikasi SHA-256 setiap file provider. Setelah mengganti
-dylib, jalankan `update-provider-hashes.py` (memulihkan `FRONTEND-BUILD.json`
-dari paket lalu memperbarui `nvk-wine-runtime.json` + `SHA256SUMS`).
+
+`nvk-runtime check` verifies the SHA-256 of every provider file. After replacing the dylib,
+run `update-provider-hashes.py` (restores `FRONTEND-BUILD.json` from the package, then updates
+`nvk-wine-runtime.json` + `SHA256SUMS`).
 
 ## Rollback
+
 ```bash
 cp /Library/GPUBundles/nvmtl/wine/lib/libnvk_wine.dylib.stock \
    /Library/GPUBundles/nvmtl/wine/lib/libnvk_wine.dylib
-/usr/bin/python3 update-provider-hashes.py   # atau salin balik manifest dari paket nvk-3.0.5
+/usr/bin/python3 update-provider-hashes.py   # or copy the manifest back from the nvk-3.0.5 package
 ```
