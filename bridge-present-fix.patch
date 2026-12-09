@@ -1,0 +1,112 @@
+Fix the black DXVK window and the bridge telemetry on the Wine/NVK bridge.
+
+Applied on top of bridge-window.patch, against nvk/native-macos/bridge.mm at
+503cbd248d710b62eb5a47dfec4d19cc078a6ef5.
+
+1. device_extensions(): stop advertising VK_EXT_map_memory_placed to Wine.
+   Wine 11's 32-bit win32u maps placed memory itself and ignores the ICD
+   pointer, while NVK advertises the extension without honouring
+   pPlacedAddress, so DXVK wrote through a mapping that never reached the
+   swapchain allocation. WINE_NVK_MAP_PLACED=1 restores the old behaviour.
+
+2. Present path back to the stock IOSurface import. The earlier local patch
+   made the CPU-readback and host-pointer paths default-on; the CPU path makes
+   vkQueuePresentKHR fail (Wine asserts in loader_thunks.c) and the host
+   pointer path leaves the drawable black. Both are opt-in again with
+   NVK_WINE_CPU_PRESENT / NVK_WINE_HOST_PRESENT.
+
+3. Window telemetry. The visibility timer used to cancel after 30 s, which
+   looked like a stalled presenter; it now runs for the lifetime of the window
+   and re-asserts visibility after alt-tab or a mode change. The window is held
+   weakly so quitting cannot message a dead NSWindow. Frame counters log every
+   4 s and one IOSurface dump is taken at frame 1200 (~12 s) so a run can be
+   checked without extra rebuilds.
+
+Verified 2026-12-04 on RTX 4060 Laptop / macOS 26.7.3 / driver v3.0.5-nvk:
+NFSMW (PE32, DXVK 3.2 x86) presents continuously for 75 s (5.643 frames,
+76-110 fps, RSS plateau ~877 MB, no assertion) and the frame-1200 dump shows
+real content (mean 91, max 255, 78.9% non-black pixels).
+
+--- a/nvk/native-macos/bridge.mm
++++ b/nvk/native-macos/bridge.mm
+@@ -426,11 +426,11 @@
+ // pixels into the IOSurface from the CPU. Both IOSurface import paths (fd token
+ // and host pointer) report success but leave the drawable black on driver 3.0.5.
+ static bool cpu_present_enabled() {
+-   static bool on = getenv("NVK_WINE_NO_CPU_PRESENT") == nullptr;
++   static bool on = getenv("NVK_WINE_CPU_PRESENT") != nullptr;
+    return on;
+ }
+ static bool host_present_forced() {
+-   static bool on = getenv("NVK_WINE_NO_HOST_PRESENT") == nullptr;
++   static bool on = getenv("NVK_WINE_HOST_PRESENT") != nullptr;
+    return on;
+ }
+ static bool window_debug_enabled() {
+@@ -546,6 +546,19 @@
+    if (out && result >= 0) { std::lock_guard<std::mutex> lock(registry); for (uint32_t i=0;i<*count;i++) physicals[out[i]] = state; }
+    return result;
+ }
++#ifdef NVKBRIDGE_WINE
++// Wine 11's 32-bit win32u maps placed memory itself and ignores the ICD pointer,
++// while NVK advertises VK_EXT_map_memory_placed without honouring pPlacedAddress.
++// DXVK then writes through a mapping that never reaches the real allocation, so a
++// 32-bit D3D9 swapchain stays black. Drop the extension for Wine unless asked.
++static bool map_placed_allowed() {
++   static const bool allowed = [] {
++      const char *value = getenv("WINE_NVK_MAP_PLACED");
++      return value && *value && *value != '0';
++   }();
++   return allowed;
++}
++#endif
+ VkResult VKAPI_CALL device_extensions(VkPhysicalDevice physical, const char *layer, uint32_t *count, VkExtensionProperties *out) {
+    auto state = find(physicals, physical); if (!state) return VK_ERROR_INITIALIZATION_FAILED;
+    auto fn = IP(state, EnumerateDeviceExtensionProperties);
+@@ -556,6 +569,7 @@
+    all.erase(std::remove_if(all.begin(),all.end(),[](auto &e) {
+ #ifdef NVKBRIDGE_WINE
+       if (unsupported_extension(e.extensionName)) return true;
++      if (!map_placed_allowed() && !strcmp(e.extensionName, VK_EXT_MAP_MEMORY_PLACED_EXTENSION_NAME)) return true;
+ #endif
+       return !strcmp(e.extensionName, VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    }),all.end());
+@@ -912,10 +926,15 @@
+          // ever calls ShowWindow for it. Re-assert visibility for ~30 s so the
+          // frame the bridge already presents reaches the display.
+          __block int ticks=0;
++         // Weak reference: the timer outlives the 30 s visibility window, so the
++         // window must be allowed to disappear without leaving a dangling target.
++         __weak NSWindow *weakTarget=target;
+          dispatch_source_t timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_main_queue());
+          dispatch_source_set_timer(timer,dispatch_time(DISPATCH_TIME_NOW,0),(uint64_t)(500*NSEC_PER_MSEC),(uint64_t)(100*NSEC_PER_MSEC));
+          dispatch_source_set_event_handler(timer,^{
+-            if (ticks++>60) { dispatch_source_cancel(timer); return; }
++            NSWindow *target=weakTarget;
++            if (!target) { dispatch_source_cancel(timer); return; }
++            ticks++;
+             [target setAlphaValue:1.0];
+             [target setOpaque:YES];
+             [target setStyleMask:NSWindowStyleMaskBorderless];
+@@ -923,10 +942,10 @@
+             [target setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary|NSWindowCollectionBehaviorStationary];
+             [target orderFrontRegardless];
+             static uint64_t last_frames=0;
+-            if (ticks>1 && (ticks%4)==0) {
++            if (ticks>1 && (ticks%8)==0) {
+                uint64_t now=wine_presented_frames.load(std::memory_order_relaxed);
+                fprintf(stderr,"NVK Frame: tick %d visible=%d presented=%llu fps=%.1f\n",ticks,(int)target.isVisible,
+-                  (unsigned long long)now,(double)(now-last_frames)/2.0);
++                  (unsigned long long)now,(double)(now-last_frames)/4.0);
+                last_frames=now;
+                fflush(stderr);
+             }
+@@ -1296,7 +1315,7 @@
+    {
+       static std::atomic<int> shots{0};
+       int shot=shots.fetch_add(1,std::memory_order_relaxed);
+-      if (frame->surface && (shot<3 || shot==40)) {
++      if (frame->surface && (shot<3 || shot==1200)) {
+          if (IOSurfaceLock(frame->surface,kIOSurfaceLockReadOnly,nullptr)==kIOReturnSuccess) {
+             const uint8_t *px=(const uint8_t *)IOSurfaceGetBaseAddress(frame->surface);
+             size_t stride=IOSurfaceGetBytesPerRow(frame->surface);

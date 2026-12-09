@@ -1,0 +1,278 @@
+diff --git a/nvk/native-macos/bridge.mm b/nvk/native-macos/bridge.mm
+index 56eb408..dd9ca32 100644
+--- a/nvk/native-macos/bridge.mm
++++ b/nvk/native-macos/bridge.mm
+@@ -2,6 +2,9 @@
+ #define VK_USE_PLATFORM_METAL_EXT
+ #include <vulkan/vulkan.h>
+ #import <Foundation/Foundation.h>
++#ifdef NVKBRIDGE_WINE
++#import <AppKit/AppKit.h>
++#endif
+ #import <QuartzCore/CAMetalLayer.h>
+ #import <Metal/Metal.h>
+ #import <IOSurface/IOSurface.h>
+@@ -12,6 +15,7 @@
+ #include <dlfcn.h>
+ #include <cerrno>
+ #include <climits>
++#include <cmath>
+ #include "../../plugin/nvmtl_fd_token.h"
+ #include "../../plugin/nvmtl_rebind_import.h"
+ #include <fcntl.h>
+@@ -58,6 +62,8 @@
+ // Optional local profiling. Timings include the rendering dependencies waited
+ // by the copy fence; they are not GPU timestamps for the copy alone.
+ std::array<std::atomic<uint64_t>,16> present_stats{};
++// Local patch: unconditional presented-frame counter (0 = no frame ever reached Metal).
++std::atomic<uint64_t> wine_presented_frames{};
+ struct PresentTimer {
+    bool active;
+    unsigned counter;
+@@ -411,6 +417,60 @@ bool nvidia_device_is_headless(id<MTLDevice> device) {
+ // before Vulkan chooses NVIDIA. Only defer this initial foreign
+ // binding; an NVIDIA-bound layer must retain the existing device checks.
+ // Called under registry so a second surface cannot reset an owned layer.
++// Local patch: Wine presents a 1080p swapchain into a window that stays at its
++// startup size. Log the geometry so the mismatch is visible in the launcher log.
++// Local patch: force the host-pointer IOSurface import. The fd-token import
++// reports success on driver 3.0.5 but the allocation is not the IOSurface
++// memory, so every GPU copy lands nowhere and the window stays black.
++// Local patch: present through a plain host-visible Vulkan buffer and copy the
++// pixels into the IOSurface from the CPU. Both IOSurface import paths (fd token
++// and host pointer) report success but leave the drawable black on driver 3.0.5.
++static bool cpu_present_enabled() {
++   static bool on = getenv("NVK_WINE_NO_CPU_PRESENT") == nullptr;
++   return on;
++}
++static bool host_present_forced() {
++   static bool on = getenv("NVK_WINE_NO_HOST_PRESENT") == nullptr;
++   return on;
++}
++static bool window_debug_enabled() {
++   return true;
++}
++static void log_layer_geometry(const char *where, CAMetalLayer *layer) {
++   if (!window_debug_enabled() || !layer) return;
++   CGSize bounds = layer.bounds.size, drawable = layer.drawableSize;
++   CGFloat scale = layer.contentsScale;
++   id delegate = layer.delegate;
++   NSView *view = [delegate isKindOfClass:[NSView class]] ? (NSView *)delegate : nil;
++   NSRect view_frame = view ? view.frame : NSZeroRect;
++   NSWindow *window = view.window;
++   NSRect window_frame = window ? window.frame : NSZeroRect;
++   NSRect screen_frame = window.screen ? window.screen.frame : NSZeroRect;
++   if (FILE *f = fopen("/tmp/nvk-window.log","a")) { fprintf(f,"NVK Window[%s]: layer=%.0fx%.0f scale=%.2f drawable=%.0fx%.0f view=%.0fx%.0f window=%.0fx%.0f screen=%.0fx%.0f visible=%d level=%ld\n",
++      where,bounds.width,bounds.height,scale,drawable.width,drawable.height,
++      view_frame.size.width,view_frame.size.height,window_frame.size.width,window_frame.size.height,
++      screen_frame.size.width,screen_frame.size.height,window&&window.isVisible?1:0,window?(long)window.level:0L); fclose(f); }
++   fflush(stderr);
++}
++// Local patch: grow the Wine window to the swapchain size when asked.
++static void fit_window_to_extent(CAMetalLayer *layer, VkExtent2D extent) {
++   if (!layer) return;
++   if (const char *off = getenv("NVK_WINE_FIT_WINDOW"); off && *off == '0') return;
++   id delegate = layer.delegate;
++   NSView *view = [delegate isKindOfClass:[NSView class]] ? (NSView *)delegate : nil;
++   NSWindow *window = view.window;
++   if (!view || !window) return;
++   CGFloat scale = layer.contentsScale > 0 ? layer.contentsScale : 1.0;
++   NSSize want = NSMakeSize(extent.width / scale, extent.height / scale);
++   if (fabs(view.frame.size.width - want.width) < 2 && fabs(view.frame.size.height - want.height) < 2) return;
++   [window setContentSize:want];
++   [window setStyleMask:NSWindowStyleMaskBorderless];
++   [window setLevel:NSMainMenuWindowLevel + 1];
++   [window makeKeyAndOrderFront:nil];
++   fprintf(stderr,"NVK Window: resized to %.0fx%.0f for swapchain %ux%u\n",want.width,want.height,extent.width,extent.height);
++   fflush(stderr);
++}
++
+ void prepare_surface_device(CAMetalLayer *layer) {
+    id<MTLDevice> initial=layer.device;
+    if (!initial || !initial.registryID) return;
+@@ -527,7 +587,7 @@ bool limited_bar_memory(const VkPhysicalDeviceMemoryProperties &memory) {
+ void enable_host_present(const std::shared_ptr<Device> &d,std::vector<const char *> &extensions) {
+    // A headless NVIDIA GPU publishes through IOSurface system pages.
+    // A display-owning GPU needs host import only for limited-BAR recovery.
+-   if(!d->present_from_host && !limited_bar_memory(d->memory))return;
++   if(!host_present_forced() && !d->present_from_host && !limited_bar_memory(d->memory))return;
+    uint32_t count=0;
+    auto enumerate_extensions=IP(d->instance,EnumerateDeviceExtensionProperties);
+    if(enumerate_extensions(d->physical,nullptr,&count,nullptr)!=VK_SUCCESS)return;
+@@ -702,6 +762,7 @@ VkResult VKAPI_CALL create_surface(VkInstance instance,const VkMetalSurfaceCreat
+    std::lock_guard<std::mutex> lock(registry);
+ #ifdef NVKBRIDGE_WINE
+    prepare_surface_device(surface->layer);
++   log_layer_geometry("surface",surface->layer);
+ #endif
+    surfaces[*out]=surface;
+    return VK_SUCCESS;
+@@ -800,7 +861,9 @@ VkResult VKAPI_CALL create_swapchain(VkDevice device,const VkSwapchainCreateInfo
+    s->layer.device=d->metal; s->layer.pixelFormat=info->imageFormat==VK_FORMAT_B8G8R8A8_SRGB?MTLPixelFormatBGRA8Unorm_sRGB:MTLPixelFormatBGRA8Unorm;
+    s->layer.framebufferOnly=NO; s->layer.allowsNextDrawableTimeout=YES;
+    s->layer.maximumDrawableCount=std::min(3u,info->minImageCount);
++   log_layer_geometry("before",s->layer);
+    s->layer.drawableSize=CGSizeMake(info->imageExtent.width,info->imageExtent.height);
++   fit_window_to_extent(s->layer,info->imageExtent);
+    s->layer.displaySyncEnabled=info->presentMode!=VK_PRESENT_MODE_IMMEDIATE_KHR;
+    s->layer.opaque=info->compositeAlpha==VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    auto c=std::make_shared<Chain>(); c->dev=d;c->surface=s;c->format=info->imageFormat;c->extent=info->imageExtent;c->present_mode=info->presentMode;
+@@ -837,6 +900,58 @@ VkResult VKAPI_CALL create_swapchain(VkDevice device,const VkSwapchainCreateInfo
+    c->handle=(VkSwapchainKHR)(uintptr_t)next_handle.fetch_add(1);*out=c->handle;
+    { std::lock_guard<std::mutex> lock(registry);chains[c->handle]=c; }
+    if (auto old=find(chains,info->oldSwapchain)) { std::lock_guard<std::mutex> lock(old->mutex);old->retired=true;old->available.notify_all(); }
++#ifdef NVKBRIDGE_WINE
++   {
++      id delegate=s->layer.delegate;
++      NSView *view=[delegate isKindOfClass:[NSView class]]?(NSView *)delegate:nil;
++      NSWindow *win=view.window;
++      if (win) {
++         NSWindow *target=win;
++         CAMetalLayer *theLayer=s->layer;
++         // Wine keeps the HWND hidden when the 32-bit DXVK path presents; nothing
++         // ever calls ShowWindow for it. Re-assert visibility for ~30 s so the
++         // frame the bridge already presents reaches the display.
++         __block int ticks=0;
++         dispatch_source_t timer=dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER,0,0,dispatch_get_main_queue());
++         dispatch_source_set_timer(timer,dispatch_time(DISPATCH_TIME_NOW,0),(uint64_t)(500*NSEC_PER_MSEC),(uint64_t)(100*NSEC_PER_MSEC));
++         dispatch_source_set_event_handler(timer,^{
++            if (ticks++>60) { dispatch_source_cancel(timer); return; }
++            [target setAlphaValue:1.0];
++            [target setOpaque:YES];
++            [target setStyleMask:NSWindowStyleMaskBorderless];
++            [target setLevel:NSMainMenuWindowLevel];
++            [target setCollectionBehavior:NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary|NSWindowCollectionBehaviorStationary];
++            [target orderFrontRegardless];
++            static uint64_t last_frames=0;
++            if (ticks>1 && (ticks%4)==0) {
++               uint64_t now=wine_presented_frames.load(std::memory_order_relaxed);
++               fprintf(stderr,"NVK Frame: tick %d visible=%d presented=%llu fps=%.1f\n",ticks,(int)target.isVisible,
++                  (unsigned long long)now,(double)(now-last_frames)/2.0);
++               last_frames=now;
++               fflush(stderr);
++            }
++            id ld=theLayer.delegate;
++            NSView *lv=[ld isKindOfClass:[NSView class]]?(NSView *)ld:nil;
++            if (lv) {
++               [lv setWantsLayer:YES];
++               if (!theLayer.hidden) {} else theLayer.hidden=NO;
++               theLayer.opacity=1.0;
++               if (!CGRectEqualToRect(theLayer.frame,lv.bounds)) theLayer.frame=lv.bounds;
++               if (lv.layer!=theLayer) [lv.layer addSublayer:theLayer];
++            }
++            if (ticks==1||ticks==8) {
++               fprintf(stderr,"NVK Layer: tick %d frame=%.0fx%.0f bounds=%.0fx%.0f hidden=%d opacity=%.1f view_wantsLayer=%d view_layer_is_ours=%d content=%.0fx%.0f window_visible=%d\n",
++                  ticks,theLayer.frame.size.width,theLayer.frame.size.height,theLayer.bounds.size.width,theLayer.bounds.size.height,
++                  (int)theLayer.hidden,(double)theLayer.opacity,lv?(int)lv.wantsLayer:-1,
++                  lv?(int)(lv.layer==theLayer):-1,
++                  target.contentView.frame.size.width,target.contentView.frame.size.height,(int)target.isVisible);
++               fflush(stderr);
++            }
++         });
++         dispatch_resume(timer);
++      }
++   }
++#endif
+    fprintf(stderr,"NVK Bridge: swapchain %ux%u, %u Vulkan images, %lu Metal slots\n",c->extent.width,c->extent.height,info->minImageCount,(unsigned long)s->layer.maximumDrawableCount);
+    return VK_SUCCESS;
+ }
+@@ -905,6 +1020,7 @@ VkResult VKAPI_CALL acquire_image2(VkDevice device,const VkAcquireNextImageInfoK
+    size_t row{}, allocation_size{};
+    void *host_pointer{};
+    bool host_locked{};
++   void *readback_map{};
+    ~Frame() {
+       auto d=dev;
+       if (d->uncertain) return;
+@@ -913,6 +1029,7 @@ VkResult VKAPI_CALL acquire_image2(VkDevice device,const VkAcquireNextImageInfoK
+       if (fence) DP(d,DestroyFence)(d->raw,fence,nullptr);
+       if (buffer) DP(d,DestroyBuffer)(d->raw,buffer,nullptr);
+       if (memory) DP(d,FreeMemory)(d->raw,memory,nullptr);
++      if (readback_map && memory) DP(d,UnmapMemory)(d->raw,memory);
+       if (host_locked) IOSurfaceUnlock(surface,0,nullptr);
+       if (surface) CFRelease(surface);
+    }
+@@ -1054,7 +1171,20 @@ VkResult copy_to_drawable(const std::shared_ptr<Chain> &c,id<CAMetalDrawable> dr
+       frame->surface=(IOSurfaceRef)CFRetain(surface);frame->row=row;frame->allocation_size=size;
+       frame->bytes=(uint64_t)row*c->extent.height;
+       VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};buffer.size=frame->bytes;buffer.usage=VK_BUFFER_USAGE_TRANSFER_DST_BIT|VK_BUFFER_USAGE_TRANSFER_SRC_BIT;buffer.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
+-      if(d->present_from_host) {
++      if(cpu_present_enabled()) {
++         r=DP(d,CreateBuffer)(d->raw,&buffer,nullptr,&frame->buffer);if(r!=VK_SUCCESS) return r;
++         VkMemoryRequirements req{};DP(d,GetBufferMemoryRequirements)(d->raw,frame->buffer,&req);
++         int mt=memory_type(*d,req.memoryTypeBits,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++         if(mt<0) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++         allocation.allocationSize=req.size;allocation.memoryTypeIndex=mt;
++         r=DP(d,AllocateMemory)(d->raw,&allocation,nullptr,&frame->memory);
++         if(r==VK_SUCCESS) r=DP(d,BindBufferMemory)(d->raw,frame->buffer,frame->memory,0);
++         if(r==VK_SUCCESS) r=DP(d,MapMemory)(d->raw,frame->memory,0,VK_WHOLE_SIZE,0,&frame->readback_map);
++         if(r!=VK_SUCCESS) return r;
++         memset(frame->readback_map,0x40,frame->bytes);
++         fprintf(stderr,"NVK Bridge: CPU present path (readback buffer %llu bytes)\n",(unsigned long long)frame->bytes);
++      } else if(d->present_from_host || host_present_forced()) {
+          r=import_host_frame(frame,buffer);
+          if(r!=VK_SUCCESS) {
+             fprintf(stderr,"NVK Bridge: headless drawable host-page import failed (%d)\n",r);
+@@ -1149,9 +1279,53 @@ VkResult copy_to_drawable(const std::shared_ptr<Chain> &c,id<CAMetalDrawable> dr
+       if(IOSurfaceUnlock(frame->surface,0,nullptr)!=kIOReturnSuccess)return VK_ERROR_SURFACE_LOST_KHR;
+       frame->host_locked=false;
+    } else {
++      if (frame->readback_map) {
++         if (IOSurfaceLock(frame->surface,0,nullptr)!=kIOReturnSuccess) return VK_ERROR_SURFACE_LOST_KHR;
++         uint8_t *dst=(uint8_t *)IOSurfaceGetBaseAddress(frame->surface);
++         const uint8_t *src=(const uint8_t *)frame->readback_map;
++         if (!dst || !src) { IOSurfaceUnlock(frame->surface,0,nullptr); return VK_ERROR_SURFACE_LOST_KHR; }
++         memcpy(dst,src,frame->bytes);
++         IOSurfaceUnlock(frame->surface,0,nullptr);
++      }
+       if (surface_dirty(d->raw,IOSurfaceGetID(frame->surface),0)) return VK_ERROR_SURFACE_LOST_KHR;
+       publish_tag(frame->surface);
+    }
++#ifdef NVKBRIDGE_WINE
++   // Local patch: dump a few finished frames so a dark screen can be traced to
++   // the pixels themselves (black image) or to compositing (image present).
++   {
++      static std::atomic<int> shots{0};
++      int shot=shots.fetch_add(1,std::memory_order_relaxed);
++      if (frame->surface && (shot<3 || shot==40)) {
++         if (IOSurfaceLock(frame->surface,kIOSurfaceLockReadOnly,nullptr)==kIOReturnSuccess) {
++            const uint8_t *px=(const uint8_t *)IOSurfaceGetBaseAddress(frame->surface);
++            size_t stride=IOSurfaceGetBytesPerRow(frame->surface);
++            size_t w=IOSurfaceGetWidth(frame->surface),h=IOSurfaceGetHeight(frame->surface);
++            if (px && w>1 && h>1) {
++               char path[128];snprintf(path,sizeof path,"/tmp/nvk-frame-%d.ppm",shot);
++               if (FILE *f=fopen(path,"wb")) {
++                  fprintf(f,"P6\n%zux%zu\n255\n",w,h);
++                  uint8_t *line=(uint8_t *)malloc(w*3);
++                  uint64_t sum=0;int n=0;uint8_t maxv=0;
++                  for (size_t y=0;y<h;y++) {
++                     const uint8_t *src=px+y*stride;
++                     for (size_t x=0;x<w;x++) {
++                        uint8_t b=src[x*4],g=src[x*4+1],r=src[x*4+2];
++                        line[x*3]=r;line[x*3+1]=g;line[x*3+2]=b;
++                     }
++                     if (line) fwrite(line,1,w*3,f);
++                     if (y%60==0) for (size_t x=0;x<w;x+=60) { uint8_t v=src[x*4+1];sum+=v;n++;if(v>maxv)maxv=v; }
++                  }
++                  free(line);fclose(f);
++                  fprintf(stderr,"NVK FrameDump: %s mean=%.1f max=%d\n",path,n?(double)sum/n:0.0,(int)maxv);
++                  fflush(stderr);
++               }
++            }
++            IOSurfaceUnlock(frame->surface,kIOSurfaceLockReadOnly,nullptr);
++         }
++      }
++   }
++#endif
+    [frame->drawable present];
+    publication.finish();
+    frame->drawable=nil;
+@@ -1163,6 +1337,7 @@ VkResult copy_to_drawable(const std::shared_ptr<Chain> &c,id<CAMetalDrawable> dr
+    if(c->surface->hud)c->surface->hud->record(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count());
+ #endif
+    copies++;copy_bytes+=frame->bytes;
++   wine_presented_frames.fetch_add(1,std::memory_order_relaxed);
+    if(d->profile_present) { present_stats[0]++;present_stats[13]+=frame->bytes; }
+    // Never park the drawable, unfinished work or unbounded VRAM imports.
+    // A retained IOSurface pins its identity, matching the driver's idle-import
