@@ -7,6 +7,19 @@
 Patch for `libnvk_wine.dylib` (winebridge) so 32-bit D3D9 games rendered through
 DXVK/NVK actually appear on screen.
 
+## Tested device
+
+| | |
+|---|---|
+| Laptop | MSI Katana 15 B13VFK (MS-1585) |
+| CPU | Intel Core i7-13620H — 6 P-cores + 4 E-cores, 10 cores / 16 threads |
+| Memory | 16 GB DDR5-5200 |
+| GPU | NVIDIA GeForce RTX 4060 Laptop GPU, 8 GB (AD107) |
+| Storage | 1 TB Samsung MZVL41T0HBLB NVMe SSD |
+| Display | 1920 × 1080, 144 Hz |
+| OS | macOS 26.7.3 (25G342), SMBIOS MacBookPro16,2 |
+| Software | NVK driver 3.4 (patch validated on v3.0.5-nvk), DXVK 3.2 x86, Wine 11.0-1 |
+
 ## Problem
 
 Wine creates a 1920x1080 HWND, DXVK creates a 1920x1080 swapchain on that window's
